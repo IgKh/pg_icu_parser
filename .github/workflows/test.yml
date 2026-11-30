@@ -3,13 +3,16 @@ on:
   push:
     branches:
       - master
+  pull_request:
+    branches:
+      - master
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        tag: [10-bullseye, 11-bullseye, 12-bullseye, 13-bullseye, 14-bullseye, 15-bullseye, 16-bullseye]
+        tag: [14-bookworm, 15-trixie, 16-trixie, 17-trixie, 18-trixie, 19-trixie]
 
     runs-on: ubuntu-latest
     container:
@@ -19,7 +22,7 @@ jobs:
 
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Install dependencies
         run: apt-get update && apt-get install -y gcc make postgresql-server-dev-${PG_MAJOR} libicu-dev
@@ -38,7 +41,7 @@ jobs:
 
       - name: Save regression results
         if: failure()
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v7
         with:
           name: regression-${{ matrix.tag }}
           path: |
