@@ -37,7 +37,9 @@ jobs:
         run: until pg_isready --username=postgres; do sleep 1; done
 
       - name: Run regression tests
-        run: make installcheck REGRESS_OPTS="--user postgres"
+        run: |
+          make installcheck REGRESS_OPTS="--user postgres"
+          PGUSER=postgres sh test/encodings.sh
 
       - name: Save regression results
         if: failure()

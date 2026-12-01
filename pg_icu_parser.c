@@ -14,13 +14,13 @@
 #include <tsearch/ts_public.h>
 #include <utils/elog.h>
 #include <utils/guc.h>
-#include <utils/pg_locale.h>
 
 #ifndef USE_ICU
 #error Must build against PostgreSQL compiled with ICU support
 #endif //USE_ICU
 
 #include <unicode/ubrk.h>
+#include <unicode/ucnv.h>
 #include <unicode/utext.h>
 
 //
@@ -47,11 +47,11 @@ PG_FUNCTION_INFO_V1(icuparser_headline);
 typedef struct
 {
     char*           orig_text;
-    UChar*          utext;
+    int32_t         text_len;
+    UChar*          utf16;
+    int32_t*        byte_offsets;
     UBreakIterator* iter;
-    int32_t         token_start_pos;
-    int32_t         token_end_pos;
-    char*           curr_token;
+    int32_t         token_start_byte;
 }
 ParserState;
 
@@ -103,6 +103,61 @@ icuparser_lextype(PG_FUNCTION_ARGS)
     PG_RETURN_POINTER(descr);
 }
 
+static int32_t
+convert_to_utf16(ParserState* state)
+{
+    int          encoding = GetDatabaseEncoding();
+    const char*  name = get_encoding_name_for_icu(encoding);
+    UErrorCode   rc = U_ZERO_ERROR;
+    UConverter*  converter;
+    int32_t      len;
+
+    if (name == NULL) {
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("encoding \"%s\" not supported by ICU", pg_encoding_to_char(encoding))));
+    }
+    converter = ucnv_open(name, &rc);
+    if (U_FAILURE(rc)) {
+        ereport(ERROR, (errmsg("could not open ICU converter for %s: %s", name, u_errorName(rc))));
+    }
+
+    PG_TRY();
+    {
+        const char* source = state->orig_text;
+        UChar*      target;
+
+        ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_STOP, NULL, NULL, NULL, &rc);
+        len = ucnv_toUChars(converter, NULL, 0, source, state->text_len, &rc);
+        if (U_FAILURE(rc) && rc != U_BUFFER_OVERFLOW_ERROR) {
+            ereport(ERROR, (errmsg("could not decode %s input: %s", name, u_errorName(rc))));
+        }
+
+        rc = U_ZERO_ERROR;
+        ucnv_resetToUnicode(converter);
+        state->utf16 = palloc(mul_size((Size)len + 1, sizeof(UChar)));
+        state->byte_offsets = palloc(mul_size((Size)len + 1, sizeof(int32_t)));
+        target = state->utf16;
+        /* A single conversion buffer keeps every offset relative to orig_text. */
+        ucnv_toUnicode(converter, &target, state->utf16 + len,
+                       &source, state->orig_text + state->text_len,
+                       state->byte_offsets, true, &rc);
+        if (U_FAILURE(rc)) {
+            ereport(ERROR, (errmsg("could not decode %s input: %s", name, u_errorName(rc))));
+        }
+        len = target - state->utf16;
+        state->byte_offsets[len] = state->text_len;
+    }
+    PG_CATCH();
+    {
+        ucnv_close(converter);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    ucnv_close(converter);
+    return len;
+}
+
 Datum
 icuparser_start(PG_FUNCTION_ARGS)
 {
@@ -111,7 +166,6 @@ icuparser_start(PG_FUNCTION_ARGS)
 
     ParserState* state;
     char*        locale;
-    int32_t      converted_len;
     UText*       ut;
     UErrorCode   rc;
 
@@ -124,25 +178,18 @@ icuparser_start(PG_FUNCTION_ARGS)
 
     rc = U_ZERO_ERROR;
     state->orig_text = text;
-    state->utext = NULL;
-
-    if (GetDatabaseEncoding() != PG_UTF8) {
-        converted_len = icu_to_uchar(&state->utext, text, text_len);
-
-        ut = utext_openUChars(NULL, state->utext, converted_len, &rc);
-        if (U_FAILURE(rc)) {
-            ereport(ERROR,
-                    (errmsg("could not load UTF-16 text into ICU UText object: %s",
-                            u_errorName(rc))));
-        }
+    state->text_len = text_len;
+    if (GetDatabaseEncoding() == PG_UTF8) {
+        ut = utext_openUTF8(NULL, text, text_len, &rc);
     }
     else {
-        ut = utext_openUTF8(NULL, text, text_len, &rc);
-        if (U_FAILURE(rc)) {
-            ereport(ERROR,
-                    (errmsg("could not load UTF-8 text into ICU UText object: %s",
-                            u_errorName(rc))));
-        }
+        int32_t len = convert_to_utf16(state);
+        ut = utext_openUChars(NULL, state->utf16, len, &rc);
+    }
+    if (U_FAILURE(rc)) {
+        ereport(ERROR,
+                (errmsg("could not load text into ICU UText object: %s",
+                        u_errorName(rc))));
     }
 
     state->iter = ubrk_open(UBRK_WORD, locale, NULL, -1, &rc);
@@ -166,9 +213,7 @@ icuparser_start(PG_FUNCTION_ARGS)
     // keep it around as long as the original text is kept.
     utext_close(ut);
 
-    state->token_start_pos = ubrk_first(state->iter);
-    state->token_end_pos = ubrk_next(state->iter);
-    state->curr_token = NULL;
+    ubrk_first(state->iter);
 
     PG_RETURN_POINTER(state);
 }
@@ -198,36 +243,28 @@ icuparser_nexttoken(PG_FUNCTION_ARGS)
     char**       out_token     = (char**)PG_GETARG_POINTER(1);
     int*         out_token_len = (int*)PG_GETARG_POINTER(2);
 
-    int32_t token_type;
+    int32_t end = ubrk_next(state->iter);
+    int32_t end_byte = end;
 
-    if (state->token_end_pos == UBRK_DONE) {
+    if (end == UBRK_DONE) {
         PG_RETURN_INT32(0);
     }
 
-    if (state->utext != NULL) {
-        if (state->curr_token != NULL) {
-            pfree(state->curr_token);
-            state->curr_token = NULL;
+    if (state->byte_offsets != NULL) {
+        int32_t previous = state->byte_offsets[end - 1];
+        end_byte = state->byte_offsets[end];
+        /* A break inside one source character has no corresponding byte boundary. */
+        if (previous < 0 || end_byte <= previous ||
+            end_byte <= state->token_start_byte || end_byte > state->text_len) {
+            ubrk_close(state->iter);
+            ereport(ERROR, (errmsg("ICU word boundary has no source byte offset")));
         }
-
-        *out_token_len = icu_from_uchar(
-            &state->curr_token,
-            state->utext + state->token_start_pos,
-            state->token_end_pos - state->token_start_pos);
-
-        *out_token = state->curr_token;
-    }
-    else {
-        *out_token = state->orig_text + state->token_start_pos;
-        *out_token_len = state->token_end_pos - state->token_start_pos;
     }
 
-    token_type = ubrk_getRuleStatus(state->iter);
-
-    state->token_start_pos = state->token_end_pos;
-    state->token_end_pos = ubrk_next(state->iter);
-
-    PG_RETURN_INT32(convert_token_type(token_type));
+    *out_token = state->orig_text + state->token_start_byte;
+    *out_token_len = end_byte - state->token_start_byte;
+    state->token_start_byte = end_byte;
+    PG_RETURN_INT32(convert_token_type(ubrk_getRuleStatus(state->iter)));
 }
 
 Datum
@@ -235,14 +272,11 @@ icuparser_end(PG_FUNCTION_ARGS)
 {
     ParserState* state = (ParserState*)PG_GETARG_POINTER(0);
 
-    if (state->curr_token != NULL) {
-        pfree(state->curr_token);
-    }
-
     ubrk_close(state->iter);
 
-    if (state->utext != NULL) {
-        pfree(state->utext);
+    if (state->utf16 != NULL) {
+        pfree(state->utf16);
+        pfree(state->byte_offsets);
     }
     pfree(state);
 
